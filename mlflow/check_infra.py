@@ -4,11 +4,12 @@
 
 Checks:
   1. S3: every bucket exists and accepts write, read and delete.
-  2. Presigned URL: the server signs a download link that works without keys
-     (this is how devices will download models and datasets).
-  3. MLflow: create a run, log a parameter, a metric and an artifact, and read the
+  2. MLflow: create a run, log a parameter, a metric and an artifact, and read the
      artifact back (artifact goes through the server to S3).
-Prints a curl command to test the presigned link from a device.
+Devices never use S3: they download through the artifact gateway (iot-server-background).
+
+    docker compose run --rm mlflow check NODE001 NODE003
+also leaves datasets/infra-check/<DEVICE>/hello.txt to test the gateway from each device.
 """
 
 import os
@@ -56,29 +57,6 @@ def check_buckets(s3, buckets):
             report(f"S3 bucket {bucket}", False, str(err))
 
 
-def check_presigned(s3, bucket):
-    key = "infra-check/hello.txt"
-    try:
-        s3.put_object(Bucket=bucket, Key=key, Body=b"hola desde fedsbc\n")
-        url = s3.generate_presigned_url("get_object", Params={"Bucket": bucket, "Key": key},
-                                        ExpiresIn=600)
-        with urllib.request.urlopen(url, timeout=10) as resp:
-            ok = resp.read() == b"hola desde fedsbc\n"
-        report("URL firmada (red interna)", ok)
-    except Exception as err:
-        report("URL firmada (red interna)", False, str(err))
-    return key
-
-
-def public_link(bucket, key):
-    """Sign with the address the devices use. The signature includes the host."""
-    endpoint = env("S3_PUBLIC_ENDPOINT_URL")
-    if not endpoint and env("S3_ENDPOINT_URL"):
-        endpoint = f"http://{env('HOST_IP')}:3900"
-    public = s3_client(endpoint)
-    return public.generate_presigned_url("get_object", Params={"Bucket": bucket, "Key": key},
-                                         ExpiresIn=3600)
-
 
 def check_mlflow():
     import mlflow
@@ -120,14 +98,17 @@ def main():
     s3 = s3_client(env("S3_ENDPOINT_URL"))
     print("== Almacenamiento S3 ==")
     check_buckets(s3, buckets)
+    devices = [d for d in sys.argv[1:] if d.strip()]
     datasets = next((b for b in buckets if "dataset" in b), buckets[0])
-    key = check_presigned(s3, datasets)
+    for dev in devices:
+        key = f"infra-check/{dev}/hello.txt"
+        try:
+            s3.put_object(Bucket=datasets, Key=key, Body=f"hola {dev}\n".encode())
+            report(f"Archivo de prueba para {dev}", True, f"/datasets/{key}")
+        except Exception as err:
+            report(f"Archivo de prueba para {dev}", False, str(err))
     print("== MLflow ==")
     check_mlflow()
-
-    print("\n== Prueba desde un dispositivo (válida 1 hora) ==")
-    print("Ejecuta esto en una Pi; debe imprimir 'hola desde fedsbc':")
-    print(f'curl -s "{public_link(datasets, key)}"')
 
     failed = RESULTS.count(False)
     print(f"\nResultado: {len(RESULTS) - failed}/{len(RESULTS)} pruebas OK")

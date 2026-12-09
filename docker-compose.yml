@@ -3,7 +3,12 @@
 #
 #   docker compose up -d --build        start everything
 #   docker compose ps                   check status
-#   docker compose run --rm mlflow check    end-to-end check (S3 + presigned URL + MLflow)
+#   docker compose run --rm mlflow check    end-to-end check (S3 buckets + MLflow)
+#
+# OT/IT separation: devices never reach the services of this file except Mosquitto.
+# Object storage and MLflow are IT-only: published on IT_BIND_IP (127.0.0.1 on a
+# single-NIC server) or not published at all. Other server stacks join the internal
+# network "fedsbc" and use service names (garage, mlflow, postgresql).
 
 services:
   postgresql:
@@ -68,13 +73,14 @@ services:
 
   # S3-compatible object storage (models, datasets, run artifacts, MLflow artifacts).
   # The platform only depends on the S3 API: on a cloud server, point the S3_* settings
-  # to AWS S3 and remove this service.
+  # to AWS S3 and remove this service. Devices never reach it: they download through
+  # the artifact gateway (iot-server-background).
   garage:
     image: dxflrs/garage:${GARAGE_VERSION}
     command: ["/garage", "server", "--single-node", "--default-bucket"]
     ports:
-      - "3900:3900"   # S3 API (devices download with presigned URLs)
-      - "3903:3903"   # admin API and web console (login with GARAGE_ADMIN_TOKEN)
+      - "${IT_BIND_IP}:3900:3900"   # S3 API (IT side only)
+      - "${IT_BIND_IP}:3903:3903"   # admin API and web console (login with GARAGE_ADMIN_TOKEN)
     environment:
       GARAGE_RPC_SECRET: ${GARAGE_RPC_SECRET}
       GARAGE_ADMIN_TOKEN: ${GARAGE_ADMIN_TOKEN}
@@ -117,7 +123,7 @@ services:
       garage-init:
         condition: service_completed_successfully
     ports:
-      - "${MLFLOW_PORT}:5000"
+      - "${IT_BIND_IP}:${MLFLOW_PORT}:5000"
     environment:
       POSTGRES_HOST: postgresql
       POSTGRES_PORT: "5432"
@@ -130,13 +136,16 @@ services:
       MLFLOW_ARTIFACTS_DESTINATION: s3://${S3_BUCKET_MLFLOW}
       # S3 access for the server (and for the check command)
       S3_ENDPOINT_URL: ${S3_ENDPOINT_URL}
-      S3_PUBLIC_ENDPOINT_URL: ${S3_PUBLIC_ENDPOINT_URL}
       S3_REGION: ${S3_REGION}
       S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
       S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY}
       S3_BUCKETS: ${S3_BUCKET_MODELS},${S3_BUCKET_DATASETS},${S3_BUCKET_RUNS},${S3_BUCKET_MLFLOW}
-      HOST_IP: ${HOST_IP}
     restart: always
+
+networks:
+  default:
+    # Fixed name so other stacks (iot-server-background, iot-server-fl) can join it
+    name: fedsbc
 
 volumes:
   postgres-db:
