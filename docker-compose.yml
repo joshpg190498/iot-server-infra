@@ -1,16 +1,27 @@
-version: '3.8'
+# Server infrastructure for fedsbc.
+# All settings come from the .env file next to this file (copy .env.example to .env).
+#
+#   docker compose up -d --build        start everything
+#   docker compose ps                   check status
+#   docker compose run --rm mlflow check    end-to-end check (S3 + presigned URL + MLflow)
+
 services:
   postgresql:
     image: postgres:alpine3.20
-    ports: 
+    ports:
       - "5432:5432"
     volumes:
       - postgres-db:/var/lib/postgresql/data
       - ./postgresql:/docker-entrypoint-initdb.d
     environment:
-      POSTGRES_USER: postgres-sbc-pms
-      POSTGRES_PASSWORD: postgres-sbc-pms
-      POSTGRES_DB: db_sbc_pms
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     restart: always
 
   mosquitto:
@@ -22,15 +33,15 @@ services:
       - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf
       - ./certs:/mosquitto/config/certs
     restart: always
-  
+
   zookeeper:
     image: confluentinc/cp-zookeeper:7.4.3
     ports:
       - 2181:2181
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
-    restart: always      
-    
+    restart: always
+
   kafka:
     image: confluentinc/cp-kafka:7.4.3
     depends_on:
@@ -39,22 +50,96 @@ services:
       - 9092:9092
     environment:
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://192.168.1.41:9092 # CHANGE WITH YOUR HOST IP
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://${HOST_IP}:9092
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
     restart: always
-  
+
   kafka-init:
     image: confluentinc/cp-kafka:7.4.3
     depends_on:
       - kafka
-    command: > # CHANGE WITH YOUR HOST IP
+    command: >
       /bin/sh -c "
       sleep 30 &&
-      kafka-topics --create --topic device-update-events --bootstrap-server 192.168.1.41:9092 --partitions 1 --replication-factor 1 --if-not-exists &&
-      kafka-topics --create --topic device-data-events --bootstrap-server 192.168.1.41:9092 --partitions 1 --replication-factor 1 --if-not-exists
+      kafka-topics --create --topic device-update-events --bootstrap-server ${HOST_IP}:9092 --partitions 1 --replication-factor 1 --if-not-exists &&
+      kafka-topics --create --topic device-data-events --bootstrap-server ${HOST_IP}:9092 --partitions 1 --replication-factor 1 --if-not-exists
       "
+
+  # S3-compatible object storage (models, datasets, run artifacts, MLflow artifacts).
+  # The platform only depends on the S3 API: on a cloud server, point the S3_* settings
+  # to AWS S3 and remove this service.
+  garage:
+    image: dxflrs/garage:${GARAGE_VERSION}
+    command: ["/garage", "server", "--single-node", "--default-bucket"]
+    ports:
+      - "3900:3900"   # S3 API (devices download with presigned URLs)
+      - "3903:3903"   # admin API and web console (login with GARAGE_ADMIN_TOKEN)
+    environment:
+      GARAGE_RPC_SECRET: ${GARAGE_RPC_SECRET}
+      GARAGE_ADMIN_TOKEN: ${GARAGE_ADMIN_TOKEN}
+      GARAGE_DEFAULT_ACCESS_KEY: ${S3_ACCESS_KEY_ID}
+      GARAGE_DEFAULT_SECRET_KEY: ${S3_SECRET_ACCESS_KEY}
+      GARAGE_DEFAULT_BUCKET: ${S3_BUCKET_MODELS}
+    volumes:
+      - ./garage/garage.toml:/etc/garage.toml:ro
+      - garage-meta:/var/lib/garage/meta
+      - garage-data:/var/lib/garage/data
+    restart: always
+
+  # One-shot job: creates the other buckets and gives the platform key access.
+  # Safe to run again.
+  garage-init:
+    image: python:3.12-alpine
+    depends_on:
+      - garage
+    command: ["python", "/init/init_buckets.py"]
+    environment:
+      GARAGE_ADMIN_URL: http://garage:3903
+      GARAGE_ADMIN_TOKEN: ${GARAGE_ADMIN_TOKEN}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
+      S3_BUCKETS: ${S3_BUCKET_MODELS},${S3_BUCKET_DATASETS},${S3_BUCKET_RUNS},${S3_BUCKET_MLFLOW}
+    volumes:
+      - ./garage/init_buckets.py:/init/init_buckets.py:ro
+    restart: "no"
+
+  # Experiment tracking. Metadata in Postgres (database MLFLOW_DB), artifacts in S3.
+  # Clients upload artifacts through the server, so they do not need S3 keys.
+  mlflow:
+    build:
+      context: ./mlflow
+      args:
+        MLFLOW_VERSION: ${MLFLOW_VERSION}
+    image: fedsbc-mlflow:${MLFLOW_VERSION}
+    depends_on:
+      postgresql:
+        condition: service_healthy
+      garage-init:
+        condition: service_completed_successfully
+    ports:
+      - "${MLFLOW_PORT}:5000"
+    environment:
+      POSTGRES_HOST: postgresql
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      MLFLOW_DB: ${MLFLOW_DB}
+      MLFLOW_WORKERS: ${MLFLOW_WORKERS}
+      MLFLOW_ALLOWED_HOSTS: ${MLFLOW_ALLOWED_HOSTS}
+      MLFLOW_ARTIFACTS_DESTINATION: s3://${S3_BUCKET_MLFLOW}
+      # S3 access for the server (and for the check command)
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL}
+      S3_PUBLIC_ENDPOINT_URL: ${S3_PUBLIC_ENDPOINT_URL}
+      S3_REGION: ${S3_REGION}
+      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID}
+      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY}
+      S3_BUCKETS: ${S3_BUCKET_MODELS},${S3_BUCKET_DATASETS},${S3_BUCKET_RUNS},${S3_BUCKET_MLFLOW}
+      HOST_IP: ${HOST_IP}
+    restart: always
 
 volumes:
   postgres-db:
   postgresql:
+  garage-meta:
+  garage-data:
