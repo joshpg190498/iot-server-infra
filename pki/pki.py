@@ -9,7 +9,7 @@ only this script is. Run it through the launcher: python pki/run.py <command>.
     pki finish            end of transition: stop trusting the old CA
 
 Settings come from iot-server-infra/.env:
-    HOST_IP, PKI_SERVER_IPS, PKI_SERVER_DNS, PKI_DEVICE_MODE, PKI_SHARED_CN, PKI_DEVICES,
+    HOST_IP, PKI_SERVER_IPS (all server IPs devices may use: LAN, VPN...), PKI_SERVER_DNS, PKI_DEVICE_MODE, PKI_SHARED_CN, PKI_DEVICES,
     PKI_DEVICE_CERTS, PKI_BACKGROUND_CERTS, PKI_WEB_CERTS, PKI_DAYS
 
 Device mode (PKI_DEVICE_MODE):
@@ -158,14 +158,33 @@ def ensure_ca(days):
 
 
 # ---------------------------------------------------------------- certificates
-def needs_issue(crt_path, ca_crt):
-    """True if missing, not signed by our CA or close to expiry."""
+def san_set(ips=(), dns=()):
+    return {("ip", str(ipaddress.ip_address(i))) for i in ips} | {("dns", d.lower()) for d in dns}
+
+
+def cert_sans(crt):
+    try:
+        ext = crt.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except x509.ExtensionNotFound:
+        return set()
+    return ({("ip", str(i)) for i in ext.get_values_for_type(x509.IPAddress)}
+            | {("dns", d.lower()) for d in ext.get_values_for_type(x509.DNSName)})
+
+
+def needs_issue(crt_path, ca_crt, want_sans=None):
+    """True if missing, not signed by our CA, close to expiry or (server
+    certificates) its addresses differ from PKI_SERVER_IPS / PKI_SERVER_DNS."""
     if not os.path.exists(crt_path):
         return True
     with open(crt_path, "rb") as f:
         crt = x509.load_pem_x509_certificate(f.read())
     left = crt.not_valid_after_utc - dt.datetime.now(dt.timezone.utc)
-    return crt.issuer != ca_crt.subject or left < dt.timedelta(days=RENEW_DAYS)
+    if crt.issuer != ca_crt.subject or left < dt.timedelta(days=RENEW_DAYS):
+        return True
+    if want_sans is not None and cert_sans(crt) != want_sans:
+        print(f"[pki] {os.path.basename(crt_path)}: cambiaron las direcciones del servidor, se emite de nuevo")
+        return True
+    return False
 
 
 def issue(cn, server, ca_crt, ca_key, days, ips=(), dns=()):
@@ -195,9 +214,9 @@ def issue(cn, server, ca_crt, ca_key, days, ips=(), dns=()):
 def ensure_cert(name, server, ca_crt, ca_key, s, dns_extra=()):
     folder = os.path.join(OUT_DIR, name)
     crt_path = os.path.join(folder, f"{name}-crt.pem")
-    if needs_issue(crt_path, ca_crt):
-        ips = s.ips if server else ()
-        dns = list(s.dns) + list(dns_extra) if server else ()
+    ips = s.ips if server else ()
+    dns = list(s.dns) + list(dns_extra) if server else ()
+    if needs_issue(crt_path, ca_crt, san_set(ips, dns) if server else None):
         if server and not ips and not dns:
             sys.exit("Define HOST_IP o PKI_SERVER_IPS en .env (IP por la que llegan los dispositivos)")
         crt, key = issue(name, server, ca_crt, ca_key, s.days, ips, dns)
